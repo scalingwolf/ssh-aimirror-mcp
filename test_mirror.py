@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -257,6 +258,18 @@ class Tests(unittest.TestCase):
             mirror.main(["scan", "--open"])
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("--open requires incidents", stderr.getvalue())
+
+    def test_connections_commit_or_roll_back_and_close(self):
+        with self.m.connect() as db:
+            db.execute("INSERT INTO events VALUES(NULL,1,'edge','load','0.1',NULL)")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+        with self.assertRaisesRegex(RuntimeError, "stop"), self.m.connect() as failed:
+            failed.execute("INSERT INTO events VALUES(NULL,2,'edge','load','0.2',NULL)")
+            raise RuntimeError("stop")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            failed.execute("SELECT 1")
+        self.assertEqual([e["result"] for e in self.m.history()], ["0.1"])
 
     def test_disk_story_opens_ledger_incident_and_isolates_state(self):
         self.assertEqual(list(mirror.STORIES), ["checkout", "disk"])
