@@ -31,6 +31,8 @@ docker run --rm -p 127.0.0.1:8787:8787 ssh-mirror
 
 Open http://127.0.0.1:8787 and choose **Scan fleet**. Checkout has failed. Request a restart and deny it. Request it again and approve. Then drag the activity slider back to see what happened.
 
+To try a full-disk incident on `ledger` instead (where a restart does not help), run `python3 mirror.py dashboard --story disk` (`mcp`, `scan` and `monitor` accept `--story` too).
+
 To start from the beginning, delete the `~/.ssh-mirror` folder. If you already use real hosts, their history is in there too, so set `MIRROR_HOME` to an empty folder instead.
 
 ## Connect your AI

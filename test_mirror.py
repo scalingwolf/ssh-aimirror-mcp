@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -256,6 +257,84 @@ class Tests(unittest.TestCase):
             mirror.main(["scan", "--open"])
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("--open requires incidents", stderr.getvalue())
+
+    def test_disk_story_opens_ledger_incident_and_isolates_state(self):
+        self.assertEqual(list(mirror.STORIES), ["checkout", "disk"])
+        default_expected = hashlib.sha256(
+            json.dumps([True, self.m.hosts], sort_keys=True).encode()
+        ).hexdigest() + ".db"
+        self.assertEqual(self.m.path.name, default_expected)
+
+        disk = Mirror(root=self.root, story="disk")
+        self.assertNotEqual(disk.path, self.m.path)
+        result = disk.scan()
+        self.assertGreater(int(result["ledger"]["disk"][:-1]), 90)
+        self.assertEqual({h: r["service"] for h, r in result.items()},
+                         {"edge": "active", "checkout": "active", "ledger": "active"})
+        self.assertEqual(disk.deployment("checkout")["status"], "match")
+        incident, = disk.incidents()
+        self.assertEqual((incident["host"], incident["metric"], incident["closed"] is None),
+                         ("ledger", "disk", True))
+        for host in ("edge", "checkout", "ledger"):
+            with self.assertRaisesRegex(ValueError, "Only failed or inactive units qualify"):
+                disk.request(host)
+
+        # Default checkout story remains untouched and isolated.
+        self.assertEqual(self.m.history(), [])
+        self.assertEqual(self.m.incidents(), [])
+        default_scan = self.m.scan()
+        self.assertEqual(default_scan["checkout"]["service"], "failed")
+        self.assertEqual(default_scan["ledger"]["disk"], "49%")
+        self.assertEqual(self.m.deployment("checkout")["status"], "mismatch")
+
+        with self.assertRaises(mirror.UserInputError):
+            Mirror(root=self.root, story="unknown")
+        hosts = self.root / "live.json"
+        hosts.write_text(json.dumps({"shop": {"service": "shop.service"}}))
+        with self.assertRaises(mirror.UserInputError):
+            Mirror(hosts, self.root, story="disk")
+
+    def test_story_option_cli(self):
+        def run(*args):
+            return subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("mirror.py")), *args],
+                env={**os.environ, "MIRROR_HOME": str(self.root / "story-state")},
+                capture_output=True, text=True, check=False,
+            )
+
+        disk = run("scan", "--story", "disk")
+        self.assertEqual(disk.returncode, 0, disk.stderr)
+        disk_data = json.loads(disk.stdout)
+        self.assertGreater(int(disk_data["ledger"]["disk"][:-1]), 90)
+        self.assertEqual(disk_data["checkout"]["service"], "active")
+
+        default = run("scan", "--story", "checkout")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        default_data = json.loads(default.stdout)
+        self.assertEqual(default_data["checkout"]["service"], "failed")
+        self.assertEqual(default_data["ledger"]["disk"], "49%")
+
+        seen = {}
+        with (patch.object(mirror.Mirror.__init__, "__defaults__", (None, self.root / "cli-root")),
+              patch("web.dashboard", side_effect=lambda eng, port, sso: seen.setdefault("dash", eng)),
+              patch("mirror.serve", side_effect=lambda eng: seen.setdefault("mcp", eng)),
+              patch.object(mirror.Mirror, "monitor", lambda self_eng, interval, containers=False: seen.setdefault("monitor", self_eng))):
+            mirror.main(["dashboard", "--story", "disk"])
+            mirror.main(["mcp", "--story", "disk"])
+            mirror.main(["monitor", "--story", "disk"])
+        for mode in ("dash", "mcp", "monitor"):
+            self.assertEqual(seen[mode].story, "disk")
+        incident, = seen["dash"].incidents()
+        self.assertEqual((incident["host"], incident["metric"], incident["closed"] is None),
+                         ("ledger", "disk", True))
+
+        hosts = self.root / "hosts.json"
+        hosts.write_text(json.dumps({"shop": {"service": "shop.service"}}))
+        for bad in (["incidents", "--story", "disk"],
+                    ["scan", "--config", str(hosts), "--story", "disk"],
+                    ["scan", "--story", "nope"]):
+            result = run(*bad)
+            self.assertEqual(result.returncode, 2, (bad, result.stderr))
 
     def test_snapshot_outlives_replay(self):
         self.m.check("checkout", "service")

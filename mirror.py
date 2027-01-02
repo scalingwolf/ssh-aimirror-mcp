@@ -14,7 +14,11 @@ import subprocess
 import time
 
 DEMO_IMAGE = "sha256:" + "a" * 64
-DEMO = {"edge": 34, "checkout": 72, "ledger": 49}
+STORIES = {
+    "checkout": {"edge": 34, "checkout": 72, "ledger": 49},
+    "disk": {"edge": 34, "checkout": 72, "ledger": 94},
+}
+DEMO = STORIES["checkout"]
 STATE = Path(os.getenv("MIRROR_HOME", Path.home() / ".ssh-mirror"))
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 PROBES = {
@@ -59,8 +63,13 @@ class UserInputError(ValueError):
 
 
 class Mirror:
-    def __init__(self, config=None, root=STATE):
+    def __init__(self, config=None, root=STATE, *, story="checkout"):
         self.demo = config is None
+        if story not in STORIES:
+            raise UserInputError(f"Unknown story: {story!r}")
+        if not self.demo and story != "checkout":
+            raise UserInputError("--story cannot be used with --config")
+        self.story = story
         if self.demo:
             self.hosts = {h: {"service": "shop.service", "restart": True, "container": h, "expected_image": DEMO_IMAGE} for h in DEMO}
         else:
@@ -116,7 +125,10 @@ class Mirror:
                     or any(not isinstance(d, str) or d not in self.hosts or d == host for d in deps)
                     or len(deps) != len(set(deps))):
                 invalid("depends_on")
-        identity = json.dumps([self.demo, self.hosts], sort_keys=True)
+        identity_parts = [self.demo, self.hosts]
+        if self.demo and self.story != "checkout":
+            identity_parts.append(self.story)
+        identity = json.dumps(identity_parts, sort_keys=True)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / (hashlib.sha256(identity.encode()).hexdigest() + ".db")
         with self.connect() as db:
@@ -228,10 +240,12 @@ class Mirror:
         service = self.hosts[host]["service"]
         if self.demo:
             if task == "service":
+                if self.story == "disk":
+                    return "active"
                 with self.connect() as db:
                     fixed = db.execute("SELECT 1 FROM events WHERE host=? AND task='verified'", (host,)).fetchone()
                 return "failed" if host == "checkout" and not fixed else "active"
-            return {"disk": f"{DEMO[host]}%", "load": "0.42", "containers": "3"}[task]
+            return {"disk": f"{STORIES[self.story][host]}%", "load": "0.42", "containers": "3"}[task]
         cmd = (f"systemctl show --property=ActiveState --value {service}"
                if task == "service" else PROBES[task])
         value = ssh(host, cmd)
@@ -264,7 +278,7 @@ class Mirror:
         self.record(host, "checking", "deployment")
         try:
             if self.demo:
-                image = "sha256:" + "b"*64 if host == "checkout" else DEMO_IMAGE
+                image = "sha256:" + "b"*64 if host == "checkout" and self.story == "checkout" else DEMO_IMAGE
                 raw = f"/{name} {image} running"
             else:
                 raw = ssh(host, "docker container inspect --format "
@@ -588,6 +602,8 @@ def main(argv=None):
     parser.add_argument("--containers", action="store_true")
     parser.add_argument("--sso-policy", type=Path)
     parser.add_argument("--open", action="store_true", help="incidents: leave out the resolved ones")
+    parser.add_argument("--story", choices=tuple(STORIES),
+                        help="simulation story: checkout (default) or disk")
     args = parser.parse_args(argv)
     if args.host and args.mode != "scan":
         parser.error("--host requires scan")
@@ -597,6 +613,11 @@ def main(argv=None):
         parser.error("--sso-policy requires sso-dashboard")
     if args.open and args.mode != "incidents":
         parser.error("--open requires incidents")
+    if args.story is not None:
+        if args.mode not in ("dashboard", "mcp", "scan", "monitor"):
+            parser.error("--story requires dashboard, mcp, scan or monitor")
+        if args.config is not None:
+            parser.error("--story cannot be used with --config")
     try:
         run_command(args, parser)
     except UserInputError as exc:
@@ -604,7 +625,7 @@ def main(argv=None):
 
 
 def run_command(args, parser):
-    engine = Mirror(args.config)
+    engine = Mirror(args.config, story=args.story) if args.story else Mirror(args.config)
     if args.mode == "mcp":
         serve(engine)
     elif args.mode == "scan":
@@ -619,6 +640,8 @@ def run_command(args, parser):
             if incident["closed"] is None or not args.open:
                 print(json.dumps(incident))
     elif args.mode in ("dashboard", "sso-dashboard"):
+        if args.mode == "dashboard" and engine.demo and engine.story == "disk" and not engine.history():
+            engine.scan()
         from web import PortInUseError, dashboard
         try:
             dashboard(engine, args.port, args.sso_policy)
