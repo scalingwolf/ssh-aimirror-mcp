@@ -124,3 +124,75 @@ with sync_playwright() as w:
     check_host_search(page)
     browser.close()
     print('Host search passed in live and offline dashboards')
+
+    # Verify auto-reconnect clears stale readings, backs off, recovers, and stops on 401/redirect.
+    browser = w.chromium.launch()
+    reconnect_snapshot = {
+        'demo': True,
+        'hosts': {
+            'edge': {'service': 'edge.service', 'depends_on': ['checkout']},
+            'checkout': {'service': 'shop.service'},
+            'ledger': {'service': 'ledger.service'},
+        },
+        'latest': {
+            'edge': {'service': {'id': 1, 'at': int(time.time()), 'host': 'edge', 'task': 'service', 'result': 'active'}},
+            'checkout': {'service': {'id': 1, 'at': int(time.time()), 'host': 'checkout', 'task': 'service', 'result': 'active'}},
+            'ledger': {'service': {'id': 1, 'at': int(time.time()), 'host': 'ledger', 'task': 'service', 'result': 'active'}},
+        },
+        'events': [{'id': 1, 'at': int(time.time()), 'host': 'checkout', 'task': 'service', 'result': 'active', 'ticket': None}],
+        'incidents': [{'id': 1, 'host': 'checkout', 'metric': 'service', 'initial': 'failed',
+                       'latest': 'active', 'opened': int(time.time()), 'updated': int(time.time()), 'closed': None, 'samples': 1}],
+    }
+    mode = {'value': 'ok'}
+
+    def handle_state(route):
+        if mode['value'] == 'ok':
+            route.fulfill(json=reconnect_snapshot)
+        elif mode['value'] == 'down':
+            route.abort('connectionfailed')
+        elif mode['value'] == '401':
+            route.fulfill(status=401, body='Unauthorized')
+        elif mode['value'] == 'redirect':
+            route.fulfill(status=302, headers={'Location': 'http://mirror.test/login'})
+
+    page = browser.new_page()
+    page.set_default_timeout(4000)
+    page.route('http://mirror.test/', lambda route: route.fulfill(path='index.html', content_type='text/html'))
+    page.route('http://mirror.test/app.js', lambda route: route.fulfill(path='app.js', content_type='application/javascript'))
+    page.route('http://mirror.test/state', handle_state)
+    page.goto('http://mirror.test/')
+    page.locator('#fleet article').first.wait_for()
+    assert page.locator('#events li').count() == 1
+    assert page.locator('#issues .issue').count() == 1
+    assert page.locator('#topology').is_visible()
+
+    mode['value'] = 'down'
+    page.locator('#message').filter(has_text='Retrying in 3s').wait_for(timeout=5000)
+    assert 'Disconnected' in page.locator('#mode').inner_text()
+    assert page.locator('#status').inner_text() == 'Disconnected'
+    assert page.locator('#fleet article').count() == 0
+    assert page.locator('#events li').count() == 0
+    assert page.locator('#issues .issue').count() == 0
+    assert page.locator('#topology').is_hidden()
+    assert page.locator('#detail').is_hidden()
+    assert page.locator('#incidentPanel').is_hidden()
+    assert page.locator('#actions button').count() == 0
+
+    page.locator('#message').filter(has_text='Retrying in 6s').wait_for(timeout=6000)
+    mode['value'] = 'ok'
+    page.locator('#fleet article').first.wait_for(timeout=9000)
+    assert page.locator('#fleet article').count() == 3
+    assert page.locator('#status').inner_text() == 'Live'
+
+    mode['value'] = '401'
+    page.get_by_text('Session unavailable.', exact=False).wait_for(timeout=5000)
+    assert page.locator('#fleet').count() == 0
+
+    mode['value'] = 'ok'
+    page.goto('http://mirror.test/')
+    page.locator('#fleet article').first.wait_for()
+    mode['value'] = 'redirect'
+    page.get_by_text('Session unavailable.', exact=False).wait_for(timeout=5000)
+    assert page.locator('#fleet').count() == 0
+    browser.close()
+    print('Auto-reconnect and session-end checks passed')

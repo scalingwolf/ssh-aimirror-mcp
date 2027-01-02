@@ -160,7 +160,9 @@ function filterFleet() {
 }
 el('hostSearch').oninput = filterFleet
 function draw() {
-  const {hosts, demo, events} = frozen || data
+  const source = frozen || data
+  if (!source) return
+  const {hosts, demo, events} = source
   const scrub = el('replay')
   scrub.max = events.length
   if (!frozen) scrub.value = events.length
@@ -258,33 +260,141 @@ function draw() {
   }
 }
 el('replay').oninput = e => {
+  if (!frozen && !data) return
   frozen = e.target.value===e.target.max ? null : frozen || data
   draw()
 }
+const POLL_MS = 1500
+const MAX_BACKOFF_MS = 30000
+const REQUEST_TIMEOUT_MS = 8000
+let refreshTimer = null
+let refreshing = false
+let stopped = false
+let sessionEnded = false
+let disconnected = false
+let failureCount = 0
+let activeController = null
+
+function isSessionEnded(response) {
+  return response.type === 'opaqueredirect' ||
+    response.redirected ||
+    (response.status >= 300 && response.status < 400) ||
+    response.status === 401 ||
+    response.status === 403
+}
+
+function stopPolling() {
+  stopped = true
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  if (activeController) {
+    activeController.abort()
+    activeController = null
+  }
+}
+
+function handlePageShow(event) {
+  if (!event.persisted || sessionEnded || !stopped) return
+  stopped = false
+  refresh()
+}
+
+function scheduleRefresh(delay) {
+  if (stopped) return
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(refresh, delay)
+}
+
+function endSession() {
+  sessionEnded = true
+  stopPolling()
+  document.body.textContent = 'Session unavailable. Sign in again or check the connection, then reload.'
+  data = frozen = last = selected = previous = null
+}
+
+function showDisconnected(delay) {
+  disconnected = true
+  data = frozen = last = selected = previous = null
+  const notice = 'Connection lost. Retrying in ' + Math.round(delay / 1000) + 's…'
+  el('mode').textContent = '●  Disconnected'
+  el('intro').textContent = notice
+  el('status').textContent = 'Disconnected'
+  el('route').textContent = 'Waiting for the dashboard to come back'
+  el('message').textContent = notice
+  el('topology').hidden = true
+  el('graph').replaceChildren()
+  el('trace').textContent = ''
+  el('hostSearchRow').hidden = true
+  el('hostSearchStatus').hidden = true
+  el('hostSearchStatus').textContent = ''
+  el('fleet').replaceChildren()
+  el('actions').replaceChildren()
+  el('detail').hidden = true
+  el('metrics').replaceChildren()
+  el('incidentPanel').hidden = true
+  el('issues').replaceChildren()
+  el('events').replaceChildren()
+  const scrub = el('replay')
+  scrub.max = 0
+  scrub.value = 0
+}
+
 async function refresh() {
+  if (stopped || refreshing) return
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  refreshing = true
+  let nextDelay = POLL_MS
+  let timeoutId = null
   try {
     if (typeof offline !== 'undefined') data = offline.read()
     else {
-      const response = await fetch('/state', {redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8000)})
-      if (!response.ok) throw new Error('Session unavailable')
+      const controller = new AbortController()
+      activeController = controller
+      timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+      const response = await fetch('/state', {
+        redirect: 'manual',
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+      if (stopped) return
+      if (isSessionEnded(response)) {
+        endSession()
+        return
+      }
+      if (!response.ok) throw new Error('Dashboard unavailable')
       data = await response.json()
+      if (stopped) return
     }
+    if (disconnected) {
+      disconnected = false
+      el('message').textContent = alertsOn ? 'New incident changes only · keep this tab open' : 'Select a rack for details'
+    }
+    failureCount = 0
     notifyChanges(data)
     const key = data.events[0]?.id + ':' + Math.floor(Date.now()/5000)
     if (!frozen && key!==last) { draw(); last=key }
   } catch {
+    if (stopped) return
     if (typeof offline === 'undefined') {
-      document.body.textContent = 'Session unavailable. Sign in again or check the connection, then reload.'
-      clearInterval(refreshTimer)
-      data = frozen = null
+      failureCount++
+      nextDelay = Math.min(POLL_MS * 2 ** failureCount, MAX_BACKOFF_MS)
+      showDisconnected(nextDelay)
     }
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId)
+    activeController = null
+    refreshing = false
+    scheduleRefresh(nextDelay)
   }
 }
-let refreshing = false
-async function poll() {
-  if (refreshing) return
-  refreshing = true
-  try { await refresh() } finally { refreshing = false }
+function poll() { return refresh() }
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('pagehide', stopPolling)
+  window.addEventListener('pageshow', handlePageShow)
 }
-const refreshTimer = setInterval(poll,1500)
-poll()
+refresh()
