@@ -3,6 +3,7 @@ import argparse
 import rollback
 import cloud_vm
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -150,8 +151,15 @@ class Mirror:
                     ON incidents(host,metric) WHERE closed IS NULL;
             """)
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.path, timeout=5)
+        """Commit or roll back like sqlite3 does, then close the connection too."""
+        db = sqlite3.connect(self.path, timeout=5)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def record(self, host, task, result, ticket=None):
         with self.connect() as db:
